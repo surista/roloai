@@ -8,7 +8,9 @@ import { SymbolView } from 'expo-symbols';
 import { ContextMenu, type ContextMenuAction } from '../../modules/card-scanner';
 import ReanimatedSwipeable from 'react-native-gesture-handler/ReanimatedSwipeable';
 import {
+  ADDED_OPTIONS,
   CARD_SORT_OPTIONS,
+  addedSince,
   allTags,
   cardThumbUrl,
   companyCounts,
@@ -19,6 +21,7 @@ import {
   sortCards,
   sortText,
   telUrl,
+  type AddedWithin,
   type Card,
   type CardSort,
   type ListEntry,
@@ -30,6 +33,7 @@ import { listQueuedScans, oldestEntry, queuedScanUris, type QueuedScan } from '.
 import { subscribeToQueue } from '../lib/queueReader';
 import { addToContacts, call, email, message } from '../lib/contactActions';
 import { presentShareMenu } from '../lib/shareCardImages';
+import { presentSelectionShareMenu } from '../lib/shareSelection';
 import { confirmDelete } from '../lib/deleteFlow';
 import { setPreference, usePreferences } from '../lib/preferences';
 import { haptics } from '../lib/haptics';
@@ -44,6 +48,9 @@ interface Section {
   title: string;
   data: ListEntry[];
 }
+
+/** Both halves of a pair are selected together: the row stands for the person, not one card. */
+const idsOf = ({ card, partner }: ListEntry): string[] => (partner ? [card.id, partner.id] : [card.id]);
 
 /**
  * The letter a card files under for an alphabetical sort. Accents fold to their base letter, as
@@ -66,6 +73,10 @@ export default function CardListScreen({ navigation }: Props) {
   const setSort = (value: CardSort) => void setPreference('listSort', value);
   const [tag, setTag] = useState<string | undefined>();
   const [company, setCompany] = useState<string | undefined>();
+  const [added, setAdded] = useState<AddedWithin | undefined>();
+  // null when not selecting. Ids rather than rows, so the selection survives a change of search
+  // or filter: pick some from one company, then some from another.
+  const [selected, setSelected] = useState<Set<string> | null>(null);
   const [queue, setQueue] = useState<QueuedScan[]>([]);
   const listRef = useRef<SectionList<ListEntry, Section>>(null);
   // Jumps for the A–Z index. A section's header is measured where it actually is when it's
@@ -98,6 +109,7 @@ export default function CardListScreen({ navigation }: Props) {
     (cardId: string) => navigation.navigate('CardDetail', { cardId }),
     [navigation]
   );
+  const startSelecting = useCallback((entry: ListEntry) => setSelected(new Set(idsOf(entry))), []);
   const noteSize = useCallback((key: 'listHeader' | 'header' | 'row' | 'bareRow', height: number) => {
     setSizes((prev) => (Math.abs(prev[key] - height) < 0.5 ? prev : { ...prev, [key]: height }));
   }, []);
@@ -126,14 +138,16 @@ export default function CardListScreen({ navigation }: Props) {
 
   const tags = useMemo(() => allTags(cards), [cards]);
   const companies = useMemo(() => companyCounts(cards).slice(0, TOP_COMPANIES), [cards]);
-  const filtering = Boolean(search.trim() || tag || company);
+  const filtering = Boolean(search.trim() || tag || company || added);
+  const addedLabel = ADDED_OPTIONS.find((o) => o.value === added)?.label;
 
   // Pair up the *whole* sorted library and filter the rows afterwards: filtering first would
   // drop one half of a pair whenever only it matched and show the other as if it had no partner.
   // Sorted only when the library or the sort changes, not on every keystroke or filter.
   const sortedEntries = useMemo(() => groupPairs(sortCards(cards, sort)), [cards, sort]);
   const { sections, matchCount } = useMemo(() => {
-    const matches = filterCards(cards, { search, tag, company });
+    const addedFrom = added ? addedSince(added, new Date()) : undefined;
+    const matches = filterCards(cards, { search, tag, company, addedFrom });
     const matchIds = new Set(matches.map((c) => c.id));
     const entries = sortedEntries.filter(
       ({ card, partner }) => matchIds.has(card.id) || (partner && matchIds.has(partner.id))
@@ -152,7 +166,37 @@ export default function CardListScreen({ navigation }: Props) {
       sections: titles.map((title) => ({ title, data: byKey.get(title)! })),
       matchCount: matches.length,
     };
-  }, [cards, sortedEntries, search, tag, company, sort]);
+  }, [cards, sortedEntries, search, tag, company, added, sort]);
+
+  // What a share carries: the selected cards that still exist, in the order the list shows.
+  const selectedCards = useMemo(
+    () => (selected ? sortCards(cards, sort).filter((c) => selected.has(c.id)) : []),
+    [cards, sort, selected]
+  );
+  const selectedCount = useMemo(() => groupPairs(selectedCards).length, [selectedCards]);
+  const shownEntries = useMemo(() => sections.flatMap((s) => s.data), [sections]);
+  const allShownSelected = shownEntries.length > 0 && shownEntries.every(({ card }) => selected?.has(card.id));
+
+  const toggleEntry = useCallback((entry: ListEntry) => {
+    haptics.selection();
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const ids = idsOf(entry);
+      if (next.has(entry.card.id)) ids.forEach((id) => next.delete(id));
+      else ids.forEach((id) => next.add(id));
+      return next;
+    });
+  }, []);
+
+  const selectShown = (select: boolean) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const id of shownEntries.flatMap(idsOf)) {
+        if (select) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
 
   // Offsets for getItemLayout, indexed as SectionList counts: each section is its header, its
   // rows, then a (zero-height) footer. The separator sits inside every row but a section's last.
@@ -182,10 +226,32 @@ export default function CardListScreen({ navigation }: Props) {
   const clearFilters = () => {
     setTag(undefined);
     setCompany(undefined);
+    setAdded(undefined);
   };
 
   useLayoutEffect(() => {
+    if (selected) {
+      // Selecting, as in Mail and Photos: the bar counts what's picked and offers only Select All
+      // and Done. Search stays, so "search, Select All" picks out a company or a place.
+      navigation.setOptions({
+        title: selectedCount ? `${selectedCount} Selected` : 'Select Cards',
+        unstable_headerLeftItems: () => [
+          {
+            type: 'button',
+            label: allShownSelected ? 'Deselect All' : 'Select All',
+            disabled: shownEntries.length === 0,
+            onPress: () => selectShown(!allShownSelected),
+          },
+        ],
+        unstable_headerRightItems: () => [
+          { type: 'button', label: 'Done', variant: 'done', onPress: () => setSelected(null) },
+        ],
+      });
+      return;
+    }
     navigation.setOptions({
+      title: 'Cards',
+      unstable_headerLeftItems: undefined,
       // The system search bar, which collapses under the large title as Contacts' does.
       headerSearchBarOptions: {
         placeholder: 'Search',
@@ -202,7 +268,7 @@ export default function CardListScreen({ navigation }: Props) {
           label: 'Sort and Filter',
           icon: {
             type: 'sfSymbol',
-            name: tag || company ? 'line.3.horizontal.decrease.circle.fill' : 'line.3.horizontal.decrease.circle',
+            name: tag || company || added ? 'line.3.horizontal.decrease.circle.fill' : 'line.3.horizontal.decrease.circle',
           },
           accessibilityLabel: 'Sort and filter',
           menu: {
@@ -249,8 +315,29 @@ export default function CardListScreen({ navigation }: Props) {
                     },
                   ]
                 : []),
-              ...(tag || company
+              {
+                type: 'submenu' as const,
+                label: addedLabel ? `Added: ${addedLabel}` : 'Added',
+                icon: { type: 'sfSymbol' as const, name: 'calendar' as const },
+                items: ADDED_OPTIONS.map((option) => ({
+                  type: 'action' as const,
+                  label: option.label,
+                  state: added === option.value ? ('on' as const) : ('off' as const),
+                  onPress: () => setAdded(added === option.value ? undefined : option.value),
+                })),
+              },
+              ...(tag || company || added
                 ? [{ type: 'action' as const, label: 'Clear Filters', destructive: true, onPress: clearFilters }]
+                : []),
+              ...(cards.length
+                ? [
+                    {
+                      type: 'action' as const,
+                      label: 'Select Cards',
+                      icon: { type: 'sfSymbol' as const, name: 'checkmark.circle' as const },
+                      onPress: () => setSelected(new Set()),
+                    },
+                  ]
                 : []),
             ],
           },
@@ -271,7 +358,7 @@ export default function CardListScreen({ navigation }: Props) {
         },
       ],
     });
-  }, [navigation, sort, tag, company, tags, companies]);
+  }, [navigation, sort, tag, company, added, addedLabel, tags, companies, cards.length, selected, selectedCount, allShownSelected, shownEntries]);
 
   const readyCount = queue.filter((q) => q.draft).length;
 
@@ -297,14 +384,15 @@ export default function CardListScreen({ navigation }: Props) {
           onAction={readQueued}
         />
       )}
-      {(tag || company || search.trim()) && (
+      {filtering && (
         <View style={styles.filterRow}>
           <Text style={styles.filterText} accessibilityLiveRegion="polite">
             {matchCount} of {cards.length} cards
             {tag ? ` · #${tag}` : ''}
             {company ? ` · ${company}` : ''}
+            {addedLabel ? ` · ${addedLabel}` : ''}
           </Text>
-          {(tag || company) && (
+          {(tag || company || added) && (
             <Button onPress={clearFilters} accessibilityLabel="Clear filters">
               <Text style={styles.link}>Clear</Text>
             </Button>
@@ -372,8 +460,11 @@ export default function CardListScreen({ navigation }: Props) {
           <CardRow
             entry={item}
             onOpen={openCard}
-            showsChevron={!showIndex}
+            showsChevron={!showIndex && !selected}
             onMeasure={noteSize}
+            selected={selected ? selected.has(item.card.id) : undefined}
+            onToggle={toggleEntry}
+            onStartSelecting={startSelecting}
           />
         )}
       />
@@ -385,15 +476,30 @@ export default function CardListScreen({ navigation }: Props) {
         />
       )}
 
-      <Button
-        style={[styles.scanButton, { bottom: insets.bottom + 12 }]}
-        pressedStyle={styles.scanButtonPressed}
-        onPress={() => navigation.navigate('Scan')}
-        accessibilityLabel="Scan a card"
-      >
-        <SymbolView name="camera.viewfinder" size={22} tintColor={colors.onTint} />
-        <Text style={styles.scanButtonText}>Scan Card</Text>
-      </Button>
+      {selected ? (
+        <Button
+          style={[styles.scanButton, { bottom: insets.bottom + 12 }]}
+          pressedStyle={styles.scanButtonPressed}
+          disabled={!selectedCount}
+          onPress={() => presentSelectionShareMenu(selectedCards)}
+          accessibilityLabel={`Share ${selectedCount} ${selectedCount === 1 ? 'contact' : 'contacts'}`}
+        >
+          <SymbolView name="square.and.arrow.up" size={20} tintColor={colors.onTint} />
+          <Text style={styles.scanButtonText}>
+            {selectedCount ? `Share ${selectedCount} ${selectedCount === 1 ? 'Contact' : 'Contacts'}` : 'Share'}
+          </Text>
+        </Button>
+      ) : (
+        <Button
+          style={[styles.scanButton, { bottom: insets.bottom + 12 }]}
+          pressedStyle={styles.scanButtonPressed}
+          onPress={() => navigation.navigate('Scan')}
+          accessibilityLabel="Scan a card"
+        >
+          <SymbolView name="camera.viewfinder" size={22} tintColor={colors.onTint} />
+          <Text style={styles.scanButtonText}>Scan Card</Text>
+        </Button>
+      )}
     </>
   );
 }
@@ -409,11 +515,18 @@ const CardRow = React.memo(function CardRow({
   onOpen,
   showsChevron,
   onMeasure,
+  selected,
+  onToggle,
+  onStartSelecting,
 }: {
   entry: ListEntry;
   onOpen: (cardId: string) => void;
   showsChevron: boolean;
   onMeasure: (key: 'row' | 'bareRow', height: number) => void;
+  /** Whether the row is picked, while selecting; undefined when the list is not selecting. */
+  selected?: boolean;
+  onToggle: (entry: ListEntry) => void;
+  onStartSelecting: (entry: ListEntry) => void;
 }) {
   const { card, partner } = entry;
   const swipeRef = useRef<React.ComponentRef<typeof ReanimatedSwipeable>>(null);
@@ -429,6 +542,7 @@ const CardRow = React.memo(function CardRow({
     canMail && { id: 'email', title: 'Email', image: 'envelope' },
     { id: 'contacts', title: 'Add to Contacts', image: 'person.crop.circle.badge.plus' },
     { id: 'share', title: sharing ? 'Preparing…' : 'Share', image: 'square.and.arrow.up' },
+    { id: 'select', title: 'Select', image: 'checkmark.circle' },
     { id: 'delete', title: 'Delete', image: 'trash', destructive: true },
   ];
   const actions = candidates.filter((a): a is ContextMenuAction => Boolean(a));
@@ -439,6 +553,7 @@ const CardRow = React.memo(function CardRow({
     if (id === 'email') void email(card);
     if (id === 'contacts') void addToContacts(card);
     if (id === 'share') presentShareMenu(card, setSharing);
+    if (id === 'select') onStartSelecting(entry);
     if (id === 'delete') confirmDelete(card);
   };
 
@@ -456,6 +571,57 @@ const CardRow = React.memo(function CardRow({
 
   const names = [card, partner].filter((c): c is Card => Boolean(c)).map(displayName).join(', ');
   const subtitle = [card.jobTitle, card.company].filter(Boolean).join(' · ');
+
+  const body = (
+    <>
+      {thumb ? (
+        <Image source={{ uri: thumb }} style={styles.thumb} contentFit="cover" cachePolicy="memory-disk" transition={120} recyclingKey={card.id} />
+      ) : (
+        <View style={[styles.thumb, styles.thumbPlaceholder]}>
+          <SymbolView name="person.text.rectangle" size={20} tintColor={colors.tertiaryLabel} accessibilityElementsHidden importantForAccessibility="no" />
+        </View>
+      )}
+      <View style={styles.rowText}>
+        <Text style={styles.name} numberOfLines={1}>
+          {displayName(card)}
+          {partner && <Text style={styles.partnerName}>{'  '}{displayName(partner)}</Text>}
+        </Text>
+        {subtitle ? (
+          <Text style={styles.subtitle} numberOfLines={1}>
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      {card.followUpAt && card.followUpAt > Date.now() ? (
+        <SymbolView name="bell.fill" size={13} tintColor={colors.warning} />
+      ) : null}
+    </>
+  );
+
+  // While selecting, a row only picks: no swipe actions or context menu to trip over, and the
+  // same row box, so the measured heights the A–Z index relies on still hold.
+  if (selected !== undefined) {
+    return (
+      <View onLayout={(e: LayoutChangeEvent) => onMeasure(subtitle ? 'row' : 'bareRow', e.nativeEvent.layout.height)}>
+        <Button
+          style={styles.row}
+          pressedStyle={styles.rowPressed}
+          hitSlop={undefined}
+          onPress={() => onToggle(entry)}
+          accessibilityRole="checkbox"
+          accessibilityState={{ checked: selected }}
+          accessibilityLabel={[names, subtitle].filter(Boolean).join(', ')}
+        >
+          <SymbolView
+            name={selected ? 'checkmark.circle.fill' : 'circle'}
+            size={24}
+            tintColor={selected ? colors.tint : colors.tertiaryLabel}
+          />
+          {body}
+        </Button>
+      </View>
+    );
+  }
 
   return (
     <ReanimatedSwipeable ref={swipeRef} renderRightActions={renderRightActions} overshootRight={false} friction={1.5} rightThreshold={40}>
@@ -478,27 +644,7 @@ const CardRow = React.memo(function CardRow({
           ]}
           onAccessibilityAction={(e) => run(e.nativeEvent.actionName)}
         >
-          {thumb ? (
-            <Image source={{ uri: thumb }} style={styles.thumb} contentFit="cover" cachePolicy="memory-disk" transition={120} recyclingKey={card.id} />
-          ) : (
-            <View style={[styles.thumb, styles.thumbPlaceholder]}>
-              <SymbolView name="person.text.rectangle" size={20} tintColor={colors.tertiaryLabel} accessibilityElementsHidden importantForAccessibility="no" />
-            </View>
-          )}
-          <View style={styles.rowText}>
-            <Text style={styles.name} numberOfLines={1}>
-              {displayName(card)}
-              {partner && <Text style={styles.partnerName}>{'  '}{displayName(partner)}</Text>}
-            </Text>
-            {subtitle ? (
-              <Text style={styles.subtitle} numberOfLines={1}>
-                {subtitle}
-              </Text>
-            ) : null}
-          </View>
-          {card.followUpAt && card.followUpAt > Date.now() ? (
-            <SymbolView name="bell.fill" size={13} tintColor={colors.warning} />
-          ) : null}
+          {body}
           {showsChevron && <SymbolView name="chevron.right" size={13} tintColor={colors.tertiaryLabel} />}
         </Button>
       </ContextMenu>

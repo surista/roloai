@@ -6,6 +6,7 @@ export const FILE_UTI = {
   json: 'public.json',
   vcard: 'public.vcard',
   csv: 'public.comma-separated-values-text',
+  html: 'public.html',
 } as const;
 
 /** Keeps a person's name usable as a file name: no path separators or characters iOS dislikes. */
@@ -35,5 +36,7 @@ export async function shareTextFile(
 }
 
 function mimeFor(uti: string): string {
-  return uti === FILE_UTI.json ? 'application/json' : uti === FILE_UTI.vcard ? 'text/vcard' : 'text/csv';
+  if (uti === FILE_UTI.json) return 'application/json';
+  if (uti === FILE_UTI.vcard) return 'text/vcard';
+  return uti === FILE_UTI.html ? 'text/html' : 'text/csv';
 }

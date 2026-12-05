@@ -66,6 +66,10 @@ export interface CardFilter {
   search?: string;
   tag?: string;
   company?: string;
+  /** Only cards added at or after this time (millis). */
+  addedFrom?: number;
+  /** Only cards added before this time (millis). */
+  addedBefore?: number;
 }
 
 export function filterCards(cards: Card[], filter: CardFilter): Card[] {
@@ -73,6 +77,8 @@ export function filterCards(cards: Card[], filter: CardFilter): Card[] {
   return cards.filter((card) => {
     if (filter.tag && !card.tags.includes(filter.tag)) return false;
     if (company && foldText((card.company ?? '').trim()) !== company) return false;
+    if (filter.addedFrom !== undefined && card.createdAt < filter.addedFrom) return false;
+    if (filter.addedBefore !== undefined && card.createdAt >= filter.addedBefore) return false;
     return matchesSearch(card, filter.search ?? '');
   });
 }

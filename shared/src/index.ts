@@ -256,6 +256,8 @@ export type { CardFilter } from './search';
 export { groupPairs, pairCandidates, partnerOf } from './pairing';
 export type { ListEntry } from './pairing';
 export { cardsToCsv } from './csv';
+export { ADDED_OPTIONS, addedSince, cardsToHtml, cardsToText, exportFileName, localDayBound } from './report';
+export type { AddedWithin, ReportOptions } from './report';
 export { mapsUrl, smsUrl, telUrl, websiteUrl, mailtoUrl, qrUrlDraft, displayName } from './links';
 export { mergeFrontBack } from './merge';
 export {

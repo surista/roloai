@@ -47,6 +47,12 @@ VisionKit's scanner auto-captures continuously (it's built for multi-page docume
 
 On an already-saved card, the "Retake" / "Add Photo" controls next to Front/Back in the mobile app relaunch the same scanner for just that side — it replaces the image in Storage/Firestore (deleting the old file) without touching the text fields, since a photo retake shouldn't silently overwrite edits you've already made to the extracted details.
 
+## Selecting and sharing a set of cards
+
+For "everyone I met on that trip": filter the list (the **Added** filter covers today / the last 3, 7 or 30 days, and on the web any two dates; search also matches the event and the place a card was scanned), enter select mode (**Select** on the web; **Select Cards** in the phone's sort-and-filter menu, or long-press a card), pick cards or **Select All**, and share. A selection is kept while the search and filters change, so it can be built up across several.
+
+The selection goes out in whichever shape suits the reader: a plain-text summary to paste into a message, a one-page HTML report with the card photos (on the web it opens in a tab with a Print / Save as PDF button), a `.csv`, or a `.vcf`. A paired Japanese/English card is one person in the summary and the report. All of it is built in `shared/src/report.ts`, so both apps produce the same output. The report links to the card photos rather than embedding them, so anyone it is sent to can open them.
+
 ## Card extraction (Cloud Function)
 
 Scanning a card sends the photo(s) to the `extractCard` callable function (`functions/src/index.ts`), which calls Claude (`claude-sonnet-5`, vision + structured outputs) to read the card and return the parsed fields directly — no on-device OCR or regex guessing. When both a front and back photo are captured (common for bilingual cards, e.g. English/Japanese), both images go in one request so Claude can merge them into a single coherent record instead of parsing each side independently.
